@@ -1,0 +1,146 @@
+name: Windows RDP via Tailscale
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+    - name: Validate Secrets
+      env:
+        TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        TS_EXIT_NODE: ${{ secrets.TAILSCALE_EXIT_NODE_IP }}
+      run: |
+        # Check Tailscale key
+        if ("$env:TS_KEY" -eq "") {
+          Write-Host "::error::TAILSCALE_AUTH_KEY is missing. Add it in Settings -> Secrets -> Actions."
+          exit 1
+        }
+        if ("$env:TS_KEY" -notmatch "^tskey-(auth|client)-") {
+          Write-Host "::error::TAILSCALE_AUTH_KEY looks wrong. It should start with 'tskey-auth-' or 'tskey-client-'."
+          Write-Host "::error::You may have pasted an API access token instead of an auth key."
+          Write-Host "::error::Go to https://login.tailscale.com/admin/settings/keys and generate an AUTH KEY (not API key)."
+          exit 1
+        }
+        
+        Write-Host "[+] All secrets validated. Proceeding..."
+
+    - name: US System Fingerprint
+      run: |
+        Set-TimeZone -Id "Eastern Standard Time"
+        Set-WinSystemLocale -SystemLocale en-US
+        Set-WinUserLanguageList -LanguageList en-US -Force
+        Set-Culture -CultureInfo en-US
+        Set-WinHomeLocation -GeoId 244
+        
+        $langList = Get-WinUserLanguageList
+        $langList[0].InputMethodTips.Clear()
+        $langList[0].InputMethodTips.Add('0409:00000409')
+        Set-WinUserLanguageList -LanguageList $langList -Force
+        
+        Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location" -Name "Value" -Value "Deny" -Force
+        $adapter = Get-NetAdapter | Where-Object { $_.Status -eq "Up" } | Select-Object -First 1
+        if ($adapter) {
+          Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses ("8.8.8.8","1.1.1.1") -ErrorAction SilentlyContinue
+          Disable-NetAdapterBinding -Name $adapter.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
+        }
+
+    - name: Enable RDP
+      run: |
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+        Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "MinEncryptionLevel" -Value 3
+
+    - name: Create RDP User
+      run: |
+        $pass = "${{ secrets.RDP_USER_PASSWORD }}"
+        if ($pass -eq "") { $pass = "Pass321#@!" }
+        $secure = ConvertTo-SecureString $pass -AsPlainText -Force
+        
+        if (-not (Get-LocalUser -Name "SurveyUser" -ErrorAction SilentlyContinue)) {
+          New-LocalUser -Name "SurveyUser" -Password $secure -Description "User" -PasswordNeverExpires -AccountNeverExpires
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "SurveyUser"
+          Add-LocalGroupMember -Group "Administrators" -Member "SurveyUser"
+        }
+
+    - name: Install Chrome + Anti-Detect Policies
+      run: |
+        $url = "https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi"
+        $out = "$env:TEMP\chrome.msi"
+        Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
+        Start-Process msiexec.exe -ArgumentList "/i `"$out`" /qn /norestart" -Wait
+        Remove-Item $out -Force
+        
+        New-Item -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Force | Out-Null
+        Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Name "WebRtcLocalhostIpHandling" -Value "disable_non_proxied_udp" -Type String
+        Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Name "DefaultGeolocationSetting" -Value 1 -Type DWord
+        Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Name "ChromeCleanupEnabled" -Value 0 -Type DWord
+        Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Name "ChromeCleanupReportingEnabled" -Value 0 -Type DWord
+        Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Name "SafeBrowsingExtendedReportingEnabled" -Value 0 -Type DWord
+        Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Name "MetricsReportingEnabled" -Value 0 -Type DWord
+        Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Name "BrowserGuestModeEnabled" -Value 0 -Type DWord
+        Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Google\Chrome" -Name "IncognitoModeAvailability" -Value 0 -Type DWord
+
+    - name: Install & Connect Tailscale
+      env:
+        TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+      run: |
+        choco install tailscale -y --no-progress
+        
+        # Try to connect with retry
+        $maxRetries = 3
+        for ($i = 1; $i -le $maxRetries; $i++) {
+          Write-Host "[*] Tailscale connection attempt $i/$maxRetries..."
+          $proc = Start-Process -FilePath "C:\Program Files\Tailscale\tailscale.exe" -ArgumentList "up --auth-key=$env:TS_KEY --accept-routes --accept-dns" -PassThru -Wait
+          if ($proc.ExitCode -eq 0) {
+            Write-Host "[+] Tailscale connected successfully."
+            break
+          }
+          if ($i -eq $maxRetries) {
+            Write-Host "::error::Tailscale failed to connect after $maxRetries attempts."
+            Write-Host "::error::Your auth key may be expired, revoked, or wrong type."
+            Write-Host "::error::Generate a new key at: https://login.tailscale.com/admin/settings/keys"
+            exit 1
+          }
+          Start-Sleep -Seconds 5
+        }
+
+    - name: Configure Tailscale Exit Node (if set)
+      env:
+        TS_EXIT_NODE: ${{ secrets.TAILSCALE_EXIT_NODE_IP }}
+      run: |
+        if ($env:TS_EXIT_NODE -and $env:TS_EXIT_NODE -ne "") {
+          Write-Host "[*] Activating Tailscale exit node: $env:TS_EXIT_NODE"
+          & "C:\Program Files\Tailscale\tailscale.exe" set --exit-node="$env:TS_EXIT_NODE" --exit-node-allow-lan-access=false
+          Start-Sleep -Seconds 5
+        }
+
+    - name: Print Connection Details
+      run: |
+        $ts_ip = (& "C:\Program Files\Tailscale\tailscale.exe" ip -4)
+        $pass = "${{ secrets.RDP_USER_PASSWORD }}"
+        if ($pass -eq "") { $pass = "Pass321#@! (SET SECRET!)" }
+        
+        try {
+          $info = Invoke-RestMethod -Uri "https://ipinfo.io/json" -TimeoutSec 15
+        } catch { $info = @{ip="N/A"; city="N/A"; region="N/A"; country="N/A"; org="N/A"} }
+        
+        Write-Host "=========================================================="
+        Write-Host "RDP CONNECT: $ts_ip"
+        Write-Host "User: SurveyUser | Pass: $pass"
+        Write-Host "Public IP: $($info.ip) | $($info.city), $($info.region) | $($info.org)"
+        Write-Host "=========================================================="
+
+    - name: Keep Alive (6h)
+      run: |
+        $end = (Get-Date).AddMinutes(350)
+        $rng = New-Object Random
+        while ((Get-Date) -lt $end) {
+          Start-Sleep -Seconds ($rng.Next(45,75))
+          $left = [math]::Round(($end - (Get-Date)).TotalMinutes, 0)
+          if ($left % 10 -eq 0) { Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Alive - $left min" }
+        }
